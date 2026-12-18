@@ -30,6 +30,7 @@ import jakarta.servlet.ServletContextEvent;
 import jakarta.websocket.ClientEndpointConfig;
 import jakarta.websocket.ContainerProvider;
 import jakarta.websocket.DeploymentException;
+import jakarta.websocket.Encoder;
 import jakarta.websocket.Endpoint;
 import jakarta.websocket.EndpointConfig;
 import jakarta.websocket.Extension;
@@ -49,8 +50,10 @@ import org.apache.catalina.startup.Tomcat;
 import org.apache.tomcat.websocket.TesterMessageCountClient.BasicBinary;
 import org.apache.tomcat.websocket.TesterMessageCountClient.BasicHandler;
 import org.apache.tomcat.websocket.TesterMessageCountClient.BasicText;
+import org.apache.tomcat.websocket.TesterMessageCountClient.TesterAnnotatedEndpoint;
 import org.apache.tomcat.websocket.TesterMessageCountClient.TesterEndpoint;
 import org.apache.tomcat.websocket.TesterMessageCountClient.TesterProgrammaticEndpoint;
+import org.apache.tomcat.websocket.pojo.PojoEndpointBase;
 import org.apache.tomcat.websocket.server.WsContextListener;
 
 public class TestWsWebSocketContainer extends WsWebSocketContainerBaseTest {
@@ -133,6 +136,80 @@ public class TestWsWebSocketContainer extends WsWebSocketContainerBaseTest {
         WebSocketContainer wsContainer = ContainerProvider.getWebSocketContainer();
         wsContainer.connectToServer(TesterProgrammaticEndpoint.class, ClientEndpointConfig.Builder.create().build(),
                 new URI("ws://" + TesterEchoServer.Config.PATH_ASYNC));
+    }
+
+
+    /*
+     * The session is created but the connection can not be used. The end point instance and the encoders obtained
+     * from the instance manager must be released.
+     */
+    @Test
+    public void testConnectToServerEndpointFrameFailureReleasesResources() throws Exception {
+        Tomcat tomcat = getTomcatInstance();
+        // No file system docBase required
+        Context ctx = getProgrammaticRootContext();
+        ctx.addApplicationListener(TesterEchoServer.Config.class.getName());
+        Tomcat.addServlet(ctx, "default", new DefaultServlet());
+        ctx.addServletMapping("/", "default");
+
+        tomcat.start();
+
+        TesterInstanceManager instanceManager = new TesterInstanceManager();
+        WsWebSocketContainer wsContainer = new WsWebSocketContainer();
+        wsContainer.setInstanceManager(instanceManager);
+        // An invalid text message buffer size is only detected once the session has been created, when the frame used
+        // to process the WebSocket protocol is created.
+        wsContainer.setDefaultMaxTextMessageBufferSize(-1);
+
+        ClientEndpointConfig clientEndpointConfig =
+                ClientEndpointConfig.Builder.create().encoders(List.of(TestWsSession.TesterEncoder.class)).build();
+        try {
+            wsContainer.connectToServer(TesterProgrammaticEndpoint.class, clientEndpointConfig,
+                    new URI("ws://" + getHostName() + ":" + getPort() + TesterEchoServer.Config.PATH_ASYNC));
+            Assert.fail("The connection should have failed");
+        } catch (IllegalArgumentException expected) {
+            // Expected
+        }
+
+        Assert.assertEquals(1, instanceManager.getCreated(TesterProgrammaticEndpoint.class).size());
+        Assert.assertEquals(0, instanceManager.getNotDestroyed(TesterProgrammaticEndpoint.class).size());
+        Assert.assertEquals(1, instanceManager.getCreated(Encoder.class).size());
+        Assert.assertEquals(0, instanceManager.getNotDestroyed(Encoder.class).size());
+
+        wsContainer.destroy();
+    }
+
+
+    /*
+     * The POJO registered with the instance manager must be destroyed rather than the wrapper the WebSocket
+     * implementation uses internally.
+     */
+    @Test
+    public void testConnectToServerPojoInstanceDestroyed() throws Exception {
+        Tomcat tomcat = getTomcatInstance();
+        // No file system docBase required
+        Context ctx = getProgrammaticRootContext();
+        ctx.addApplicationListener(TesterEchoServer.Config.class.getName());
+        Tomcat.addServlet(ctx, "default", new DefaultServlet());
+        ctx.addServletMapping("/", "default");
+
+        tomcat.start();
+
+        TesterInstanceManager instanceManager = new TesterInstanceManager();
+        WsWebSocketContainer wsContainer = new WsWebSocketContainer();
+        wsContainer.setInstanceManager(instanceManager);
+
+        TesterAnnotatedEndpoint pojo = new TesterAnnotatedEndpoint();
+        Session wsSession = wsContainer.connectToServer(pojo,
+                new URI("ws://" + getHostName() + ":" + getPort() + TesterEchoServer.Config.PATH_ASYNC));
+        Assert.assertEquals(1, instanceManager.getCreated(TesterAnnotatedEndpoint.class).size());
+
+        wsSession.close();
+
+        Assert.assertTrue(instanceManager.isDestroyed(pojo));
+        Assert.assertEquals(0, instanceManager.getDestroyed(PojoEndpointBase.class).size());
+
+        wsContainer.destroy();
     }
 
 
